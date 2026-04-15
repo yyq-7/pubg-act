@@ -1,5 +1,31 @@
+# Dependency directories
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+dist-ssr/
+renderer-dist/
+release/
+
+# Electron packaging artifacts
+*.dmg
+*.exe
+*.AppImage
+*.msi
+*.deb
+*.rpm
+*.pkg
+
+# Caches
+.npm-cache/
+.eslintcache
+.stylelintcache
+.vite/
+*.tsbuildinfo
+
 # Logs
-logs
+logs/
 *.log
 npm-debug.log*
 yarn-debug.log*
@@ -7,30 +33,33 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
-ycyj_board
+# Environment and local overrides
+.env
+.env.*
+!.env.example
 *.local
-.eslintcache
-.stylelintcache
 
-/board
-board.zip
+# OS files
+.DS_Store
+Thumbs.db
 
-# types
-types/auto-imports.d.ts
-types/components.d.ts
-
-# Editor directories and files
+# IDE/editor
+.idea/
 .vscode/*
 !.vscode/extensions.json
 !.vscode/settings.json
-.idea
-.DS_Store
 *.suo
 *.ntvs*
 *.njsproj
 *.sln
 *.sw?
+
+# Legacy/custom project artifacts
+ycyj_board/
+board/
+board.zip
+
+# Generated type files
+types/auto-imports.d.ts
+types/components.d.ts
 

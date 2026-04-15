@@ -31,28 +31,23 @@ export function useAppStore() {
       optionsText: ""
     }
   });
-  const importDialog = reactive({
-    visible: false,
-    filePath: "",
-    summary: "",
-    mode: "append",
-    mappings: []
-  });
+  const selectedRecordIds = ref([]);
   const editBuffer = reactive({});
   const editingRows = reactive({});
   const sortState = reactive({
     prop: "",
     order: ""
   });
-  const readonlyFields = new Set(["code", "stockTime"]);
+  const readonlyFields = new Set(["code"]);
   const tableFieldOrder = [
     "code",
     "stockTime",
     "purchasePrice",
     "salePrice",
     "profit",
-    "baseInfo",
+    "remark",
     "highlights",
+    "baseInfo",
     "status"
   ];
   const statusOrderMap = {
@@ -122,12 +117,13 @@ export function useAppStore() {
   const statCards = computed(() => {
     const sold = sortedRecords.value.filter((item) => item.status === "已售").length;
     const unsold = sortedRecords.value.filter((item) => item.status === "未售").length;
+    const totalPurchasePrice = sortedRecords.value.reduce((sum, item) => sum + Number(item.purchasePrice || 0), 0);
+    const totalSalePrice = sortedRecords.value.reduce((sum, item) => sum + Number(item.salePrice || 0), 0);
     const totalProfit = sortedRecords.value.reduce((sum, item) => sum + Number(item.profit || 0), 0);
-    const avgProfit = sortedRecords.value.length ? totalProfit / sortedRecords.value.length : 0;
+    const totalProfitClass = totalProfit > 0 ? "profit-positive" : (totalProfit < 0 ? "profit-negative" : "profit-neutral");
     return [
       { label: "记录总数", value: sortedRecords.value.length },
-      { label: "总利润", value: formatNumber(totalProfit) },
-      { label: "平均利润", value: formatNumber(avgProfit) },
+      { label: "总利润", value: formatNumber(totalProfit), valueClass: totalProfitClass },
       { label: "已售 / 未售", value: `${sold} / ${unsold}` }
     ];
   });
@@ -173,6 +169,7 @@ export function useAppStore() {
     fields.value = appState.fields;
     records.value = appState.records;
     settings.allowManualProfit = Boolean(appState.settings.allowManualProfit);
+    selectedRecordIds.value = [];
   }
 
   function perFieldFilter(fieldKey) {
@@ -281,6 +278,52 @@ export function useAppStore() {
     records.value = records.value.filter((item) => item.id !== record.id);
     delete editingRows[record.id];
     clearRowDrafts(record.id);
+    selectedRecordIds.value = selectedRecordIds.value.filter((id) => id !== record.id);
+  }
+
+  function setSelectedRecords(rows, pageRows) {
+    const currentPageRows = Array.isArray(pageRows) ? pageRows : [];
+    const selectedRows = Array.isArray(rows) ? rows : [];
+    const nextSet = new Set(selectedRecordIds.value);
+
+    for (const row of currentPageRows) {
+      nextSet.delete(row.id);
+    }
+    for (const row of selectedRows) {
+      nextSet.add(row.id);
+    }
+
+    selectedRecordIds.value = Array.from(nextSet);
+  }
+
+  async function removeSelectedRecords() {
+    const ids = [...selectedRecordIds.value];
+    if (!ids.length) {
+      return { ok: true, deleted: 0 };
+    }
+
+    try {
+      await window.electronAPI.deleteRecords(ids);
+    } catch (error) {
+      const message = String(error?.message || error || "");
+      if (!message.includes("No handler registered for 'records:delete-batch'")) {
+        throw error;
+      }
+
+      for (const id of ids) {
+        await window.electronAPI.deleteRecord(id);
+      }
+    }
+
+    const idSet = new Set(ids);
+    records.value = records.value.filter((item) => !idSet.has(item.id));
+    selectedRecordIds.value = [];
+    for (const id of ids) {
+      delete editingRows[id];
+      clearRowDrafts(id);
+    }
+
+    return { ok: true, deleted: ids.length };
   }
 
   async function toggleManualProfit() {
@@ -323,48 +366,271 @@ export function useAppStore() {
     await loadState();
   }
 
-  async function selectImportFile() {
-    const context = await window.electronAPI.selectImportFile();
-    if (!context) return;
-    importDialog.filePath = context.filePath;
-    importDialog.summary = `${context.fileName} · 检测到 ${context.headers.length} 个字段`;
-    importDialog.mode = "append";
-    importDialog.mappings = context.headers.map((header) => {
-      const matched = fields.value.find((field) => field.name === header || field.key === header.toLowerCase());
-      return { sourceHeader: header, target: matched ? matched.key : "" };
-    });
-    importDialog.visible = true;
-  }
-
-  async function confirmImport() {
-    const mappings = Object.fromEntries(importDialog.mappings.map((item) => [item.sourceHeader, item.target]));
-    const nextState = await window.electronAPI.runImport({
-      filePath: importDialog.filePath,
-      mappings,
-      mode: importDialog.mode,
-      allowManualProfit: settings.allowManualProfit
-    });
-    fields.value = nextState.fields;
-    records.value = nextState.records;
-    settings.allowManualProfit = Boolean(nextState.settings.allowManualProfit);
-    importDialog.visible = false;
-  }
-
   async function exportRows(format) {
-    const columns = orderedFields.value.map((field) => field.name);
-    const rows = filteredRecords.value.map((record) => {
+    const exportSchema = buildExportSchema();
+    const columns = exportSchema.map((item) => item.header);
+    const selectedIds = new Set(selectedRecordIds.value);
+    const sourceRecords = selectedIds.size
+      ? records.value.filter((record) => selectedIds.has(record.id))
+      : filteredRecords.value;
+
+    const rows = sourceRecords.map((record) => {
       const row = {};
-      for (const field of orderedFields.value) {
-        row[field.name] = field.key === "stockTime" ? formatDateTimeForExport(getRecordValue(record, field.key)) : getRecordValue(record, field.key);
+      for (const item of exportSchema) {
+        const value = getRecordValue(record, item.field.key);
+        row[item.header] = item.field.key === "stockTime" ? formatDateTimeForExport(value) : value;
       }
       return row;
     });
     return window.electronAPI.runExport({ format, columns, rows });
   }
 
-  async function downloadTemplate(format = "xlsx") {
-    const columns = orderedFields.value.map((field) => field.name);
-    return window.electronAPI.downloadTemplate({ format, columns });
+  function buildExportSchema() {
+    const headerCount = new Map();
+    return orderedFields.value.map((field) => {
+      const baseHeader = String(field.name || field.key || "").trim() || String(field.key || "未命名字段");
+      const currentCount = headerCount.get(baseHeader) || 0;
+      headerCount.set(baseHeader, currentCount + 1);
+      const header = currentCount === 0 ? baseHeader : `${baseHeader}(${currentCount + 1})`;
+      return { field, header };
+    });
+  }
+
+  function buildOverviewChartSnapshot() {
+    const totalRecords = records.value.length;
+    const totalPurchasePrice = records.value.reduce((sum, item) => sum + Number(item.purchasePrice || 0), 0);
+    const totalSalePrice = records.value.reduce((sum, item) => sum + Number(item.salePrice || 0), 0);
+    const soldRecords = records.value.filter((item) => item.status === "已售").length;
+    const unsoldRecords = records.value.filter((item) => item.status === "未售").length;
+    const processingRecords = records.value.filter((item) => item.status === "处理中").length;
+    const totalProfit = records.value.reduce((sum, item) => sum + Number(item.profit || 0), 0);
+    const avgProfit = totalRecords ? totalProfit / totalRecords : 0;
+    const manualProfitRecords = records.value.filter((item) => item.profitManual).length;
+
+    return {
+      totalRecords,
+      totalPurchasePrice,
+      totalSalePrice,
+      soldRecords,
+      unsoldRecords,
+      processingRecords,
+      totalProfit,
+      avgProfit,
+      manualProfitRecords
+    };
+  }
+
+  async function exportOverviewChart() {
+    const snapshot = buildOverviewChartSnapshot();
+    if (!snapshot.totalRecords) {
+      throw new Error("当前没有可导出的数据");
+    }
+
+    const echarts = await import("echarts");
+
+    const container = document.createElement("div");
+    container.style.width = "1280px";
+    container.style.height = "720px";
+    container.style.position = "fixed";
+    container.style.left = "-10000px";
+    container.style.top = "-10000px";
+    container.style.pointerEvents = "none";
+    document.body.appendChild(container);
+
+    const chart = echarts.init(container, null, {
+      renderer: "canvas",
+      width: 1280,
+      height: 720
+    });
+
+    const option = {
+      backgroundColor: "#ffffff",
+      title: [
+        {
+          text: "数据总览关键图表",
+          subtext: `记录 ${snapshot.totalRecords} 条 · 进价 ${formatNumber(snapshot.totalPurchasePrice)} · 售价 ${formatNumber(snapshot.totalSalePrice)} · 利润 ${formatNumber(snapshot.totalProfit)}`,
+          left: 24,
+          top: 18,
+          textStyle: { fontSize: 24, fontWeight: 700, color: "#1f2d3d" },
+          subtextStyle: { fontSize: 13, color: "#7a8799" }
+        },
+        {
+          text: "状态分布",
+          left: "67%",
+          top: 18,
+          textStyle: { fontSize: 18, fontWeight: 600, color: "#1f2d3d" }
+        }
+      ],
+      tooltip: { trigger: "item" },
+      legend: {
+        bottom: 16,
+        left: "center",
+        textStyle: { color: "#475569" }
+      },
+      graphic: [
+        {
+          type: "group",
+          left: 24,
+          top: 92,
+          children: [
+            { type: "rect", shape: { width: 560, height: 430, r: 18 }, style: { fill: "#f8fbff", stroke: "#dbeafe", lineWidth: 1 } },
+            { type: "text", left: 24, top: 20, style: { text: "核心指标", fill: "#475569", fontSize: 16, fontWeight: 600 } },
+            {
+              type: "group",
+              left: 24,
+              top: 58,
+              children: [
+                { type: "rect", shape: { width: 160, height: 86, r: 14 }, style: { fill: "#ffffff", stroke: "#bfdbfe" } },
+                { type: "text", left: 16, top: 16, style: { text: "记录总数", fill: "#64748b", fontSize: 13 } },
+                { type: "text", left: 16, top: 40, style: { text: String(snapshot.totalRecords), fill: "#2563eb", fontSize: 26, fontWeight: 700 } }
+              ]
+            },
+            {
+              type: "group",
+              left: 200,
+              top: 58,
+              children: [
+                { type: "rect", shape: { width: 160, height: 86, r: 14 }, style: { fill: "#ffffff", stroke: "#bbf7d0" } },
+                { type: "text", left: 16, top: 16, style: { text: "总利润", fill: "#64748b", fontSize: 13 } },
+                { type: "text", left: 16, top: 40, style: { text: formatNumber(snapshot.totalProfit), fill: snapshot.totalProfit >= 0 ? "#16a34a" : "#dc2626", fontSize: 26, fontWeight: 700 } }
+              ]
+            },
+            {
+              type: "group",
+              left: 376,
+              top: 58,
+              children: [
+                { type: "rect", shape: { width: 160, height: 86, r: 14 }, style: { fill: "#ffffff", stroke: "#fef3c7" } },
+                { type: "text", left: 16, top: 16, style: { text: "平均利润", fill: "#64748b", fontSize: 13 } },
+                { type: "text", left: 16, top: 40, style: { text: formatNumber(snapshot.avgProfit), fill: "#d97706", fontSize: 26, fontWeight: 700 } }
+              ]
+            },
+            {
+              type: "group",
+              left: 24,
+              top: 168,
+              children: [
+                { type: "rect", shape: { width: 512, height: 86, r: 14 }, style: { fill: "#ffffff", stroke: "#e2e8f0" } },
+                { type: "text", left: 20, top: 14, style: { text: `已售 ${snapshot.soldRecords} 条`, fill: "#16a34a", fontSize: 16, fontWeight: 600 } },
+                { type: "text", left: 188, top: 14, style: { text: `未售 ${snapshot.unsoldRecords} 条`, fill: "#64748b", fontSize: 16, fontWeight: 600 } },
+                { type: "text", left: 356, top: 14, style: { text: `处理中 ${snapshot.processingRecords} 条`, fill: "#d97706", fontSize: 16, fontWeight: 600 } },
+                { type: "text", left: 20, top: 46, style: { text: `进价总计 ${formatNumber(snapshot.totalPurchasePrice)}`, fill: "#2563eb", fontSize: 14, fontWeight: 600 } },
+                { type: "text", left: 208, top: 46, style: { text: `售价总计 ${formatNumber(snapshot.totalSalePrice)}`, fill: "#7c3aed", fontSize: 14, fontWeight: 600 } },
+                { type: "text", left: 388, top: 46, style: { text: `利润总计 ${formatNumber(snapshot.totalProfit)}`, fill: snapshot.totalProfit >= 0 ? "#16a34a" : "#dc2626", fontSize: 14, fontWeight: 600 } }
+              ]
+            },
+            {
+              type: "group",
+              left: 24,
+              top: 252,
+              children: [
+                { type: "rect", shape: { width: 512, height: 144, r: 14 }, style: { fill: "#ffffff", stroke: "#e2e8f0" } },
+                { type: "text", left: 20, top: 18, style: { text: "手动利润记录", fill: "#64748b", fontSize: 13 } },
+                { type: "text", left: 20, top: 44, style: { text: String(snapshot.manualProfitRecords), fill: "#0f172a", fontSize: 28, fontWeight: 700 } },
+                { type: "text", left: 20, top: 86, style: { text: "用于反映哪些数据是手动覆盖利润", fill: "#94a3b8", fontSize: 12 } },
+                { type: "text", left: 280, top: 18, style: { text: "利润结构", fill: "#64748b", fontSize: 13 } },
+                { type: "text", left: 280, top: 48, style: { text: `正利润：${records.value.filter((item) => Number(item.profit || 0) > 0).length} 条`, fill: "#16a34a", fontSize: 14 } },
+                { type: "text", left: 280, top: 74, style: { text: `负利润：${records.value.filter((item) => Number(item.profit || 0) < 0).length} 条`, fill: "#dc2626", fontSize: 14 } },
+                { type: "text", left: 280, top: 100, style: { text: `零利润：${records.value.filter((item) => Number(item.profit || 0) === 0).length} 条`, fill: "#64748b", fontSize: 14 } }
+              ]
+            }
+          ]
+        }
+      ],
+      series: [
+        {
+          type: "pie",
+          radius: ["42%", "68%"],
+          center: ["78%", "53%"],
+          avoidLabelOverlap: false,
+          itemStyle: { borderRadius: 10, borderColor: "#fff", borderWidth: 2 },
+          label: {
+            color: "#1f2d3d",
+            formatter: "{b}\n{d}%"
+          },
+          data: [
+            { name: "已售", value: snapshot.soldRecords, itemStyle: { color: "#22c55e" } },
+            { name: "未售", value: snapshot.unsoldRecords, itemStyle: { color: "#60a5fa" } },
+            { name: "处理中", value: snapshot.processingRecords, itemStyle: { color: "#f59e0b" } }
+          ]
+        }
+      ]
+    };
+
+    chart.setOption(option);
+
+    const dataUrl = chart.getDataURL({
+      type: "png",
+      pixelRatio: 2,
+      backgroundColor: "#ffffff"
+    });
+
+    chart.dispose();
+    container.remove();
+
+    try {
+      return await window.electronAPI.exportOverviewChart({ dataUrl });
+    } catch (error) {
+      const message = String(error?.message || error || "");
+      if (!message.includes("No handler registered for 'chart:export-overview'")) {
+        throw error;
+      }
+
+      const anchor = document.createElement("a");
+      anchor.href = dataUrl;
+      anchor.download = "account-sales-overview.png";
+      anchor.click();
+
+      return {
+        canceled: false,
+        filePath: "account-sales-overview.png"
+      };
+    }
+  }
+
+  async function quickImportEntries(entries) {
+    if (!Array.isArray(entries) || !entries.length) {
+      throw new Error("未解析到可导入的记录");
+    }
+
+    let nextState;
+    try {
+      nextState = await window.electronAPI.quickImportRecords({
+        records: entries,
+        allowManualProfit: settings.allowManualProfit
+      });
+    } catch (error) {
+      const message = String(error?.message || error || "");
+      if (message.includes("No handler registered for 'records:quick-import'")) {
+        throw new Error("快速导入句柄未加载，请完全退出当前应用后重新启动再试");
+      }
+      throw error;
+    }
+
+    fields.value = nextState.fields;
+    records.value = nextState.records;
+    settings.allowManualProfit = Boolean(nextState.settings.allowManualProfit);
+    return nextState;
+  }
+
+  async function importDatabase() {
+    let result;
+    try {
+      result = await window.electronAPI.importDatabase();
+    } catch (error) {
+      const message = String(error?.message || error || "");
+      if (message.includes("No handler registered for 'database:import-db'")) {
+        throw new Error("数据库导入句柄未加载，请完全退出当前应用后重新启动再试");
+      }
+      throw error;
+    }
+
+    if (result && !result.canceled && result.state) {
+      fields.value = result.state.fields;
+      records.value = result.state.records;
+      settings.allowManualProfit = Boolean(result.state.settings.allowManualProfit);
+    }
+    return result;
   }
 
   async function backupDb() {
@@ -376,6 +642,14 @@ export function useAppStore() {
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return value;
     return date.toLocaleString("zh-CN", { hour12: false });
+  }
+
+  function formatTimeOnly(value) {
+    if (!value) return "";
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value).split("T")[1] || String(value);
+    const pad = (input) => String(input).padStart(2, "0");
+    return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
   }
 
   function formatDateTimeForExport(value) {
@@ -393,7 +667,7 @@ export function useAppStore() {
 
   function displayValue(field, row) {
     const value = getRecordValue(row, field.key);
-    return field.key === "stockTime" ? formatDateTime(value) : (value ?? "");
+    return field.key === "stockTime" ? formatTimeOnly(value) : (value ?? "");
   }
 
   function displayTagType(field, row) {
@@ -421,6 +695,58 @@ export function useAppStore() {
       return "info";
     }
     return "";
+  }
+
+  function splitHighlightsLines(value) {
+    const text = String(value ?? "").trim();
+    if (!text) {
+      return [];
+    }
+
+    return text
+      .replace(/\r\n/g, "\n")
+      .split(/\n+/g)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+
+  function getHighlightsGroups(row) {
+    const rawValue = String(getRecordValue(row, "highlights") ?? "").trim();
+    if (!rawValue) {
+      return [];
+    }
+
+    const lines = splitHighlightsLines(rawValue);
+    if (!lines.length) {
+      return [];
+    }
+
+    const qualityMeta = [
+      { tone: "elite" },
+      { tone: "premium" },
+      { tone: "good" }
+    ];
+
+    const groups = [];
+
+    lines.forEach((lineText, lineIndex) => {
+      const meta = qualityMeta[lineIndex] || qualityMeta[qualityMeta.length - 1];
+      const items = String(lineText)
+        .split(/\s*(?:\+|➕|加)\s*/g)
+        .map((item) => item.trim())
+        .filter(Boolean);
+
+      for (const [itemIndex, text] of items.entries()) {
+        groups.push({
+          tone: meta.tone,
+          text,
+          index: lineIndex,
+          itemIndex
+        });
+      }
+    });
+
+    return groups;
   }
 
   function profitClass(fieldKey, value) {
@@ -466,7 +792,7 @@ export function useAppStore() {
     quickProfitFilter,
     pagination,
     fieldDialog,
-    importDialog,
+    selectedRecordIds,
     editingRows,
     sortState,
     filteredRecords,
@@ -490,17 +816,19 @@ export function useAppStore() {
     setSort,
     addRecord,
     removeRecord,
+    setSelectedRecords,
+    removeSelectedRecords,
     toggleManualProfit,
     openFieldDialog,
     saveField,
     removeField,
-    selectImportFile,
-    confirmImport,
     exportRows,
-    downloadTemplate,
+    quickImportEntries,
+    importDatabase,
     backupDb,
     displayValue,
     displayTagType,
+    getHighlightsGroups,
     profitClass
   });
 

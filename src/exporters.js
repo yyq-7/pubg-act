@@ -19,7 +19,7 @@ function exportRowsToXlsx(filePath, columns, rows) {
   });
 
   const workbook = XLSX.utils.book_new();
-  const worksheet = XLSX.utils.json_to_sheet(sheetRows);
+  const worksheet = XLSX.utils.json_to_sheet(sheetRows, { header: columns });
   XLSX.utils.book_append_sheet(workbook, worksheet, "Records");
   XLSX.writeFile(workbook, filePath);
 }

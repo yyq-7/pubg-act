@@ -1,7 +1,6 @@
 const path = require("path");
 const fs = require("fs");
 const Database = require("better-sqlite3");
-const XLSX = require("xlsx");
 
 const BUILTIN_FIELDS = [
   { key: "code", name: "编号", type: "string", builtin: 1, readonly: 1 },
@@ -10,6 +9,7 @@ const BUILTIN_FIELDS = [
   { key: "salePrice", name: "售价", type: "number", builtin: 1 },
   { key: "profit", name: "利润", type: "number", builtin: 1 },
   { key: "highlights", name: "账号亮点", type: "string", builtin: 1 },
+  { key: "remark", name: "备注", type: "string", builtin: 1 },
   {
     key: "status",
     name: "状态",
@@ -27,6 +27,7 @@ const BUILTIN_MAP = {
   salePrice: "sale_price",
   profit: "profit",
   highlights: "highlights",
+  remark: "remark",
   status: "status",
   stockTime: "stock_time"
 };
@@ -52,10 +53,10 @@ function createDatabaseApi(userDataPath) {
       insertRecord: database.prepare(`
         INSERT INTO records (
           code, base_info, purchase_price, sale_price, profit, profit_manual,
-          highlights, status, stock_time, extra_data, created_at, updated_at
+          highlights, remark, status, stock_time, extra_data, created_at, updated_at
         ) VALUES (
           @code, @base_info, @purchase_price, @sale_price, @profit, @profit_manual,
-          @highlights, @status, @stock_time, @extra_data, @created_at, @updated_at
+          @highlights, @remark, @status, @stock_time, @extra_data, @created_at, @updated_at
         )
       `),
       updateRecord: database.prepare(`
@@ -66,7 +67,9 @@ function createDatabaseApi(userDataPath) {
             profit = @profit,
             profit_manual = @profit_manual,
             highlights = @highlights,
+            remark = @remark,
             status = @status,
+            stock_time = @stock_time,
             extra_data = @extra_data,
             updated_at = @updated_at
         WHERE id = @id
@@ -115,6 +118,7 @@ function createDatabaseApi(userDataPath) {
       profit REAL DEFAULT 0,
       profit_manual INTEGER DEFAULT 0,
       highlights TEXT DEFAULT '',
+      remark TEXT DEFAULT '',
       status TEXT DEFAULT '未售',
       stock_time TEXT NOT NULL,
       extra_data TEXT DEFAULT '{}',
@@ -128,6 +132,7 @@ function createDatabaseApi(userDataPath) {
     );
   `);
 
+    ensureRecordColumns(db);
     seedDefaults(db);
     statements = createStatements(db);
   }
@@ -171,6 +176,7 @@ function createDatabaseApi(userDataPath) {
       profit: 0,
       profit_manual: 0,
       highlights: "",
+      remark: "",
       status: "未售",
       stock_time: now,
       extra_data: "{}",
@@ -204,7 +210,9 @@ function createDatabaseApi(userDataPath) {
       profit: current.profit,
       profit_manual: current.profit_manual,
       highlights: current.highlights,
+      remark: current.remark,
       status: current.status,
+      stock_time: current.stock_time,
       updated_at: new Date().toISOString()
     };
     let touchedPurchasePrice = false;
@@ -268,6 +276,22 @@ function createDatabaseApi(userDataPath) {
   function deleteRecord(recordId) {
     statements.deleteRecord.run(recordId);
     return { ok: true };
+  }
+
+  function deleteRecords(recordIds) {
+    const ids = Array.isArray(recordIds) ? recordIds : [];
+    if (!ids.length) {
+      return { ok: true, deleted: 0 };
+    }
+
+    const transaction = db.transaction(() => {
+      for (const recordId of ids) {
+        statements.deleteRecord.run(recordId);
+      }
+    });
+
+    transaction();
+    return { ok: true, deleted: ids.length };
   }
 
   function saveField(payload) {
@@ -339,56 +363,18 @@ function createDatabaseApi(userDataPath) {
     return getSettings();
   }
 
-  function importRows(payload) {
-    const workbook = XLSX.readFile(payload.filePath, { cellDates: false });
-    const firstSheetName = workbook.SheetNames[0];
-    const sheet = workbook.Sheets[firstSheetName];
-    const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
-    const currentFields = getFields();
-    const fieldMap = Object.fromEntries(currentFields.map((field) => [field.key, field]));
-    const mappings = payload.mappings || {};
-
-    const customFieldsToCreate = [];
-    for (const [sourceHeader, target] of Object.entries(mappings)) {
-      if (typeof target === "string" && target.startsWith("__create__:")) {
-        const name = target.replace("__create__:", "").trim();
-        const key = makeFieldKey(name);
-        if (!fieldMap[key]) {
-          customFieldsToCreate.push({ key, name, type: "string", options: [] });
-          fieldMap[key] = { key, name, type: "string" };
-        }
-        mappings[sourceHeader] = key;
-      }
+  function quickImportRecords(payload) {
+    const entries = Array.isArray(payload?.records) ? payload.records : [];
+    if (!entries.length) {
+      return getAppState();
     }
 
     const usedCodes = new Set(db.prepare("SELECT code FROM records").all().map((item) => item.code));
+    const now = new Date().toISOString();
 
     const transaction = db.transaction(() => {
-      if (payload.mode === "replace") {
-        statements.clearRecords.run();
-        usedCodes.clear();
-      }
-
-      for (const field of customFieldsToCreate) {
-        statements.insertField.run({
-          key: field.key,
-          name: field.name,
-          type: field.type,
-          options: JSON.stringify(field.options),
-          builtin: 0,
-          readonly: 0,
-          created_at: new Date().toISOString()
-        });
-      }
-
-      for (const row of rows) {
-        const record = buildRecordFromImportRow(
-          row,
-          mappings,
-          fieldMap,
-          payload.allowManualProfit,
-          usedCodes
-        );
+      for (const entry of entries) {
+        const record = buildRecordFromQuickImportEntry(entry, usedCodes, payload.allowManualProfit, now);
         usedCodes.add(record.code);
         statements.insertRecord.run(record);
       }
@@ -422,13 +408,23 @@ function createDatabaseApi(userDataPath) {
     createRecord,
     updateRecord,
     deleteRecord,
+    deleteRecords,
     saveField,
     deleteField,
     updateSettings,
-    importRows,
+    quickImportRecords,
     replaceDatabase,
     getDatabasePath: () => databasePath
   };
+}
+
+function ensureRecordColumns(db) {
+  const columns = db.prepare("PRAGMA table_info(records)").all();
+  const columnNames = new Set(columns.map((item) => item.name));
+
+  if (!columnNames.has("remark")) {
+    db.exec("ALTER TABLE records ADD COLUMN remark TEXT DEFAULT ''");
+  }
 }
 
 function seedDefaults(db) {
@@ -465,6 +461,7 @@ function safeJsonParse(value, fallback) {
 }
 
 function formatRecord(row) {
+  const extraData = safeJsonParse(row.extra_data, {});
   return {
     id: row.id,
     code: row.code,
@@ -474,9 +471,10 @@ function formatRecord(row) {
     profit: row.profit,
     profitManual: Boolean(row.profit_manual),
     highlights: row.highlights,
+    remark: row.remark || String(extraData.remark || "").trim(),
     status: row.status,
     stockTime: row.stock_time,
-    extraData: safeJsonParse(row.extra_data, {}),
+    extraData,
     createdAt: row.created_at,
     updatedAt: row.updated_at
   };
@@ -501,13 +499,15 @@ function roundNumber(value) {
   return Math.round(value * 100) / 100;
 }
 
-function makeFieldKey(name) {
-  return String(name || "")
-    .trim()
-    .replace(/\s+/g, "_")
-    .replace(/[^\w\u4e00-\u9fa5]/g, "")
-    .replace(/_+/g, "_")
-    .toLowerCase();
+function normalizeQuickImportNumber(value) {
+  const number = Number(value);
+  return Number.isFinite(number) ? roundNumber(number) : 0;
+}
+
+function normalizeQuickImportDateTime(value) {
+  if (!value) return "";
+  const time = new Date(value);
+  return Number.isNaN(time.getTime()) ? String(value).trim() : time.toISOString();
 }
 
 function generateUniqueCode(existsStatement) {
@@ -521,66 +521,6 @@ function generateUniqueCode(existsStatement) {
     }
   }
   throw new Error("无法生成唯一编号");
-}
-
-function buildRecordFromImportRow(row, mappings, fieldMap, allowManualProfit, usedCodes) {
-  const now = new Date().toISOString();
-  const baseRecord = {
-    code: "",
-    base_info: "",
-    purchase_price: 0,
-    sale_price: 0,
-    profit: 0,
-    profit_manual: 0,
-    highlights: "",
-    status: "未售",
-    stock_time: now,
-    extra_data: "{}",
-    created_at: now,
-    updated_at: now
-  };
-  const extra = {};
-
-  for (const [sourceHeader, targetFieldKey] of Object.entries(mappings)) {
-    if (!targetFieldKey || !fieldMap[targetFieldKey]) {
-      continue;
-    }
-
-    const field = fieldMap[targetFieldKey];
-    const value = normalizeValue(field, row[sourceHeader]);
-
-    if (BUILTIN_MAP[targetFieldKey]) {
-      if (targetFieldKey === "profit" && !allowManualProfit) {
-        continue;
-      }
-      baseRecord[BUILTIN_MAP[targetFieldKey]] = value;
-      if (targetFieldKey === "profit") {
-        baseRecord.profit_manual = 1;
-      }
-    } else {
-      extra[targetFieldKey] = value;
-    }
-  }
-
-  if (!allowManualProfit || !baseRecord.profit_manual) {
-    baseRecord.profit = roundNumber(Number(baseRecord.sale_price) - Number(baseRecord.purchase_price));
-    baseRecord.profit_manual = 0;
-  }
-  baseRecord.extra_data = JSON.stringify(extra);
-  if (baseRecord.code) {
-    const normalizedCode = String(baseRecord.code).replace(/[^\d]/g, "").slice(-4).padStart(4, "0");
-    if (!usedCodes.has(normalizedCode)) {
-      baseRecord.code = normalizedCode;
-    } else {
-      baseRecord.code = generateImportCode(usedCodes);
-    }
-  } else {
-    baseRecord.code = generateImportCode(usedCodes);
-  }
-  if (!baseRecord.stock_time) {
-    baseRecord.stock_time = now;
-  }
-  return baseRecord;
 }
 
 function generateImportCode(usedCodes) {
@@ -597,6 +537,51 @@ function generateImportCode(usedCodes) {
   }
 
   throw new Error("导入时无法生成唯一编号");
+}
+
+function buildRecordFromQuickImportEntry(entry, usedCodes, allowManualProfit, now) {
+  const purchasePrice = normalizeQuickImportNumber(entry.purchasePrice);
+  const salePrice = normalizeQuickImportNumber(entry.salePrice);
+  const profit = normalizeQuickImportNumber(entry.profit);
+  const baseRecord = {
+    code: entry.code ? String(entry.code).trim() : "",
+    base_info: String(entry.baseInfo || "").trim(),
+    purchase_price: purchasePrice,
+    sale_price: salePrice,
+    profit,
+    profit_manual: 0,
+    highlights: String(entry.highlights || "").trim(),
+    remark: String(entry.remark || "").trim(),
+    status: String(entry.status || "未售").trim() || "未售",
+    stock_time: normalizeQuickImportDateTime(entry.stockTime) || now,
+    extra_data: JSON.stringify(entry.extraData && typeof entry.extraData === "object" ? entry.extraData : {}),
+    created_at: now,
+    updated_at: now
+  };
+
+  if (!allowManualProfit) {
+    baseRecord.profit = roundNumber(Number(baseRecord.sale_price || 0) - Number(baseRecord.purchase_price || 0));
+    baseRecord.profit_manual = 0;
+  } else if (profit || profit === 0) {
+    baseRecord.profit_manual = 1;
+  }
+
+  if (baseRecord.code) {
+    const normalizedCode = String(baseRecord.code).replace(/[^\d]/g, "").slice(-4).padStart(4, "0");
+    if (!usedCodes.has(normalizedCode)) {
+      baseRecord.code = normalizedCode;
+    } else {
+      baseRecord.code = generateImportCode(usedCodes);
+    }
+  } else {
+    baseRecord.code = generateImportCode(usedCodes);
+  }
+
+  if (!baseRecord.stock_time) {
+    baseRecord.stock_time = now;
+  }
+
+  return baseRecord;
 }
 
 module.exports = {

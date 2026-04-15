@@ -139,53 +139,6 @@ test("删除自定义字段时清理历史 extra_data", () => {
   assert.equal(state.records[0].extraData["服务器区服"], undefined);
 });
 
-test("导入 Excel 可创建新字段并在覆盖模式下重建数据", () => {
-  const { api, dir } = createTempApp();
-  const importFile = path.join(dir, "import.xlsx");
-  writeWorkbook(importFile, [
-    { 初始信息: "A账号", 进价: 50, 售价: 80, 自定义列: "高权重" },
-    { 初始信息: "B账号", 进价: 20, 售价: 60, 自定义列: "可刀" }
-  ]);
-
-  const state = api.importRows({
-    filePath: importFile,
-    mappings: {
-      初始信息: "baseInfo",
-      进价: "purchasePrice",
-      售价: "salePrice",
-      自定义列: "__create__:自定义列"
-    },
-    mode: "replace",
-    allowManualProfit: false
-  });
-
-  assert.equal(state.records.length, 2);
-  assert.equal(state.records[0].profit > 0, true);
-  assert.equal(Boolean(state.fields.find((field) => field.key === "自定义列")), true);
-});
-
-test("导入时生成的编号保持唯一", () => {
-  const { api, dir } = createTempApp();
-  const importFile = path.join(dir, "codes.xlsx");
-  writeWorkbook(importFile, [
-    { 编号: "0001", 初始信息: "A" },
-    { 编号: "0001", 初始信息: "B" }
-  ]);
-
-  const state = api.importRows({
-    filePath: importFile,
-    mappings: {
-      编号: "code",
-      初始信息: "baseInfo"
-    },
-    mode: "append",
-    allowManualProfit: false
-  });
-
-  const codes = state.records.map((item) => item.code);
-  assert.equal(new Set(codes).size, codes.length);
-});
-
 test("CSV 导出包含表头和数据行", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acct-export-"));
   const filePath = path.join(dir, "records.csv");

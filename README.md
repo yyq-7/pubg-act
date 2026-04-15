@@ -23,6 +23,29 @@ npm start
 npm run rebuild:sqlite
 ```
 
+## 打包（macOS / Windows）
+
+```bash
+# 仅构建应用目录（不生成安装包）
+npm run pack
+
+# 当前平台完整打包
+npm run dist
+
+# 打 macOS 包（dmg + zip）
+npm run dist:mac
+
+# 打 Windows 包（nsis + zip）
+npm run dist:win
+```
+
+产物输出目录：`release/`
+
+说明：
+
+- 在 macOS 上构建 Windows 安装包通常需要 Wine 环境；如果失败，建议在 Windows 机器或 CI 中执行 `npm run dist:win`。
+- 首次打包前请先执行 `npm install`，并确保已完成 `better-sqlite3` 的重建。
+
 ## 技术方案
 
 - 桌面框架：Electron

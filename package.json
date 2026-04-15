@@ -6,6 +6,10 @@
   "scripts": {
     "build:renderer": "vite build",
     "start": "npm run build:renderer && electron .",
+    "pack": "npm run build:renderer && electron-builder --dir",
+    "dist": "npm run build:renderer && electron-builder",
+    "dist:mac": "npm run build:renderer && electron-builder --mac",
+    "dist:win": "npm run build:renderer && electron-builder --win",
     "postinstall": "node scripts/rebuild-better-sqlite3.js",
     "rebuild:sqlite": "node scripts/rebuild-better-sqlite3.js",
     "test:functional": "ELECTRON_RUN_AS_NODE=1 electron tests/run-functional-tests.js"
@@ -13,7 +17,7 @@
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.2",
     "better-sqlite3": "^11.10.0",
-    "electron": "^37.10.3",
+    "echarts": "^6.0.0",
     "element-plus": "^2.13.7",
     "vue": "^3.5.32",
     "vue-router": "^4.6.4",
@@ -21,6 +25,54 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6.0.6",
+    "electron": "^37.10.3",
+    "electron-builder": "^26.8.1",
     "vite": "^8.0.8"
+  },
+  "build": {
+    "appId": "com.yyq.pubgact",
+    "productName": "PUBG Account Sales",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**/*",
+      "renderer-dist/**/*",
+      "scripts/**/*",
+      "node_modules/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/better-sqlite3/**/*"
+    ],
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "category": "public.app-category.business"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
   }
 }

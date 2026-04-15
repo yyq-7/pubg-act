@@ -1,8 +1,10 @@
 <script setup>
+import { nextTick, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { useAppStore } from "../store/useAppStore";
 
 const store = useAppStore();
+const tableRef = ref(null);
 
 async function run(action, successText, silentCancel = false) {
   try {
@@ -26,6 +28,23 @@ async function handleRemoveRecord(record) {
   }
 }
 
+async function handleRemoveSelectedRecords() {
+  if (!store.selectedRecordIds.length) {
+    return;
+  }
+
+  try {
+    await ElMessageBox.confirm(
+      `确认删除已选中的 ${store.selectedRecordIds.length} 条记录？`,
+      "批量删除确认",
+      { type: "warning" }
+    );
+    await run(store.removeSelectedRecords, "批量删除完成");
+  } catch {
+    return;
+  }
+}
+
 async function handleStartEdit(row) {
   store.startEditing(row.id);
 }
@@ -35,6 +54,10 @@ async function handleFieldBlur(row, field, value) {
 }
 
 async function handleRowFieldBlur(row, field, value, event) {
+  if (!store.isRowEditing(row.id)) {
+    return;
+  }
+
   const nextTarget = event?.relatedTarget;
   if (nextTarget && nextTarget.closest?.(`[data-row-id="${row.id}"]`)) {
     return;
@@ -46,6 +69,21 @@ async function handleRowFieldBlur(row, field, value, event) {
     ElMessage.error(error.message || "保存失败");
   } finally {
     store.stopEditing(row.id);
+  }
+}
+
+async function handleDatePickerCommit(row, field, value) {
+  if (value !== undefined) {
+    store.updateDraft(row, field, value);
+  }
+
+  await nextTick();
+  await handleRowFieldBlur(row, field, store.getDraftValue(row, field));
+}
+
+function handleDatePickerVisibleChange(row, field, visible) {
+  if (!visible) {
+    void handleDatePickerCommit(row, field);
   }
 }
 
@@ -62,6 +100,99 @@ function setDateRange(fieldKey, value) {
   filter.from = value?.[0] || "";
   filter.to = value?.[1] || "";
 }
+
+function handleSelectionChange(rows) {
+  store.setSelectedRecords(rows || [], store.pagedRecords || []);
+}
+
+function syncPageSelection() {
+  const table = tableRef.value;
+  if (!table) {
+    return;
+  }
+
+  const selectedSet = new Set(store.selectedRecordIds || []);
+  table.clearSelection();
+  for (const row of store.pagedRecords || []) {
+    if (selectedSet.has(row.id)) {
+      table.toggleRowSelection(row, true);
+    }
+  }
+}
+
+watch(
+  () => [
+    (store.pagedRecords || []).map((row) => row.id).join("|"),
+    (store.selectedRecordIds || []).join("|")
+  ].join("::"),
+  async () => {
+    await nextTick();
+    syncPageSelection();
+  },
+  { immediate: true }
+);
+
+function isMultilineField(field) {
+  const key = String(field?.key || "").toLowerCase();
+  const name = String(field?.name || "").toLowerCase();
+  return ["baseinfo", "highlights", "remark", "note", "备注"].includes(key)
+    || ["初始信息", "账号亮点", "亮点", "备注"].includes(field?.name)
+    || ["remark", "note", "备注"].includes(name);
+}
+
+function formatSummaryNumber(value) {
+  const number = Number(value || 0);
+  return Number.isFinite(number)
+    ? number.toLocaleString("zh-CN", { minimumFractionDigits: 0, maximumFractionDigits: 2 })
+    : "0";
+}
+
+function tableSummaryMethod({ columns }) {
+  const summary = new Array(columns.length).fill("");
+  const records = store.filteredRecords;
+  const totalPurchasePrice = records.reduce((sum, item) => sum + Number(item.purchasePrice || 0), 0);
+  const totalSalePrice = records.reduce((sum, item) => sum + Number(item.salePrice || 0), 0);
+  const totalProfit = records.reduce((sum, item) => sum + Number(item.profit || 0), 0);
+
+  columns.forEach((column, index) => {
+    if (column.type === "selection") {
+      summary[index] = "";
+      return;
+    }
+
+    if (column.label === "操作") {
+      summary[index] = "";
+      return;
+    }
+
+    if (column.property === "code") {
+      summary[index] = "总计";
+      return;
+    }
+
+    if (column.property === "purchasePrice") {
+      summary[index] = `进价 ${formatSummaryNumber(totalPurchasePrice)}`;
+      return;
+    }
+
+    if (column.property === "salePrice") {
+      summary[index] = `售价 ${formatSummaryNumber(totalSalePrice)}`;
+      return;
+    }
+
+    if (column.property === "profit") {
+      summary[index] = `利润 ${formatSummaryNumber(totalProfit)}`;
+    }
+  });
+
+  return summary;
+}
+
+function highlightTagType(tone) {
+  if (tone === 'elite') return 'error';
+  if (tone === 'premium') return 'success';
+  return 'primary';
+}
 </script>
 
 <template>
@@ -73,17 +204,25 @@ function setDateRange(fieldKey, value) {
       </div>
       <div class="page-head-actions">
         <el-button type="primary" @click="run(store.addRecord, '已新增一条记录')">新增记录</el-button>
-        <el-button @click="run(store.selectImportFile)">导入 CSV / Excel</el-button>
-        <el-button @click="run(() => store.downloadTemplate('xlsx'), (result) => '模板已下载到 ' + result.filePath, true)">下载模板</el-button>
+        <el-button type="danger" plain :disabled="!store.selectedRecordIds.length" @click="handleRemoveSelectedRecords">批量删除</el-button>
         <el-button @click="run(() => store.exportRows('csv'), (result) => '已导出到 ' + result.filePath, true)">导出 CSV</el-button>
         <el-button @click="run(() => store.exportRows('xlsx'), (result) => '已导出到 ' + result.filePath, true)">导出 Excel</el-button>
       </div>
     </section>
 
     <section class="stats stats-inline">
-      <article v-for="item in store.statCards" :key="item.label">
+      <article
+        v-for="item in store.statCards"
+        :key="item.label"
+        :class="[
+          'stat-card',
+          item.label === '记录总数' ? 'stat-card--count' : '',
+          item.label === '总利润' ? 'stat-card--profit' : '',
+          item.label === '已售 / 未售' ? 'stat-card--status' : ''
+        ]"
+      >
         <span class="muted">{{ item.label }}</span>
-        <strong>{{ item.value }}</strong>
+        <strong :class="item.valueClass || ''">{{ item.value }}</strong>
       </article>
     </section>
 
@@ -118,12 +257,12 @@ function setDateRange(fieldKey, value) {
       <div v-if="store.advancedFiltersVisible" class="filter-grid">
         <div v-for="field in store.fields" :key="field.key" class="filter-card">
           <label class="filter-title">{{ field.name }}</label>
-          <div v-if="field.type === 'number'" class="filter-content filter-content--range">
-            <div class="range-row">
+          <div v-if="field.type === 'number'" class="filter-content filter-content--range-inline">
+            <div class="range-inline-item">
               <span>最小</span>
               <el-input-number v-model="store.perFieldFilter(field.key).min" :controls="false" class="filter-control" />
             </div>
-            <div class="range-row">
+            <div class="range-inline-item">
               <span>最大</span>
               <el-input-number v-model="store.perFieldFilter(field.key).max" :controls="false" class="filter-control" />
             </div>
@@ -159,25 +298,32 @@ function setDateRange(fieldKey, value) {
       </div>
       <div class="table-wrap">
         <el-table
+          ref="tableRef"
           :data="store.pagedRecords"
+          :row-key="(row) => row.id"
           border
           height="100%"
           style="width: 100%"
           header-row-class-name="table-header-row"
+          show-summary
+          :summary-method="tableSummaryMethod"
+          @selection-change="handleSelectionChange"
           @sort-change="store.setSort"
         >
+          <el-table-column type="selection" width="50" fixed="left" align="center" header-align="center" />
           <el-table-column
             v-for="field in store.orderedFields"
             :key="field.key"
             :prop="field.key"
             :label="field.name"
-            :width="['baseInfo', 'highlights'].includes(field.key) ? 400 : undefined"
-            :min-width="['baseInfo', 'highlights'].includes(field.key) ? undefined : (field.type === 'string' ? 180 : 140)"
+            :width="isMultilineField(field) ? 400 : undefined"
+            :min-width="isMultilineField(field) ? undefined : (field.type === 'string' ? 180 : 140)"
             :sortable="['purchasePrice', 'salePrice', 'profit', 'status'].includes(field.key) ? 'custom' : false"
-            :class-name="['baseInfo', 'highlights'].includes(field.key) ? 'multiline-column' : ''"
+            :class-name="isMultilineField(field) ? 'multiline-column' : ''"
+            :fixed="['highlights', 'status'].includes(field.key) ? 'right' : false"
             align="center"
             header-align="center"
-            :show-overflow-tooltip="!['baseInfo', 'highlights'].includes(field.key)"
+            :show-overflow-tooltip="!isMultilineField(field)"
           >
             <template #default="{ row }">
               <div
@@ -185,8 +331,10 @@ function setDateRange(fieldKey, value) {
                 class="readonly-cell"
                 :class="[
                   store.profitClass(field.key, store.getRecordValue(row, field.key)),
-                  ['baseInfo', 'highlights'].includes(field.key) ? 'readonly-cell--multiline' : '',
-                  ['code', 'status', 'profit'].includes(field.key) ? 'readonly-cell--tag' : ''
+                  isMultilineField(field) ? 'readonly-cell--multiline' : '',
+                  ['code', 'status', 'profit'].includes(field.key) ? 'readonly-cell--tag' : '',
+                  field.key === 'highlights' ? 'readonly-cell--highlights' : '',
+                  field.key === 'stockTime' ? 'readonly-cell--time' : ''
                 ]"
                 :title="store.displayValue(field, row)"
               >
@@ -198,6 +346,17 @@ function setDateRange(fieldKey, value) {
                 >
                   {{ store.displayValue(field, row) }}
                 </el-tag>
+                <div v-else-if="field.key === 'highlights'" class="highlight-group-tags">
+                  <el-tag
+                    v-for="group in store.getHighlightsGroups(row)"
+                    :key="`${group.index}-${group.itemIndex}-${group.text}`"
+                    effect="light"
+                    round
+                    :type="highlightTagType(group.tone)"
+                  >
+                    {{ group.text }}
+                  </el-tag>
+                </div>
                 <span v-else>
                   {{ store.displayValue(field, row) }}
                 </span>
@@ -213,19 +372,23 @@ function setDateRange(fieldKey, value) {
               >
                 <option v-for="option in field.options || []" :key="option" :value="option">{{ option }}</option>
               </select>
-              <input
+              <el-date-picker
                 v-else-if="field.type === 'datetime'"
-                class="table-input"
-                type="datetime-local"
+                class="table-date-picker"
+                type="datetime"
+                value-format="YYYY-MM-DDTHH:mm:ss"
+                popper-class="table-datetime-popper"
                 :data-row-id="row.id"
                 :title="store.displayValue(field, row)"
-                :value="store.getDraftValue(row, field)"
+                :model-value="store.getDraftValue(row, field)"
+                placeholder="选择时间"
                 @focus="store.primeDraft(row, field)"
-                @input="(event) => store.updateDraft(row, field, event.target.value)"
-                @blur="(event) => handleRowFieldBlur(row, field, event.target.value, event)"
+                @update:model-value="(value) => store.updateDraft(row, field, value)"
+                @change="(value) => handleDatePickerCommit(row, field, value)"
+                @visible-change="(visible) => handleDatePickerVisibleChange(row, field, visible)"
               />
               <textarea
-                v-else-if="['baseInfo', 'highlights'].includes(field.key)"
+                v-else-if="isMultilineField(field)"
                 class="table-textarea"
                 :data-row-id="row.id"
                 :title="store.displayValue(field, row)"
